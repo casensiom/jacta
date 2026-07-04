@@ -26,6 +26,11 @@
 - [x] Document `#define` directive behavior and parsing model
 - [x] Document `#undef` directive behavior and parsing model
 - [x] Document object-like macro expansion algorithm
+- [x] Document recursion guard via hide-set (marker-based ORIG cursor approach)
+- [x] Document macro_move_last, macro_name_is_disabled, macro_name_set_disabled helpers
+- [x] Update main loop to integrate hide-set checks (cur == hideset_mark, hideset_disabled)
+- [x] Replace old pp_expand_object_like/pp_expand_function_like with lean pp_expand_macro (main loop handles hide-set)
+- [x] Add hide-set walk-through example (A → B → A) showing recursion prevention step by step
 - [x] Document function-like macro expansion algorithm
 - [x] Document stringification (`#`) behavior
 - [x] Document token pasting (`##`) behavior
@@ -45,6 +50,10 @@
 - [x] Document `#pragma` behavior for unknown pragmas
 - [x] Add preprocessor end-to-end example (successful path)
 - [x] Add preprocessor end-to-end example (error path)
+- [x] Document token stream traversal model (ORIG/CLONE two-list model, main loop, cursor-based advancement)
+- [x] Document expansion-on-advance rescan strategy (macro expansion inserts into ORIG, rescan happens via cursor)
+- [x] Update include pseudocode to use ORIG insertion pattern (Token **cur parameter, splice into ORIG)
+- [x] Update object-like and function-like expansion sections to reference traversal model
 - [x] Write Preprocessor section document
 
 # Information Structures
