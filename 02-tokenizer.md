@@ -10,7 +10,7 @@ Why this matters:
 - diagnostics become precise (line/column per token),
 - preprocessing behavior can be preserved (`has_spaces`, `is_eol`) for later stages.
 
-As defined by C11 lexical rules (§6.4), this stage is where we classify lexical elements into identifiers, constants, string literals, punctuators, and end-of-file markers.
+As defined by C11 lexical rules (§6.4), this stage is where we classify lexical elements into identifiers, constants, string literals, and punctuators.
 
 ## Scope of this tokenizer
 
@@ -30,8 +30,7 @@ typedef enum TokenKind {
     TKN_ID,
     TKN_PUNCT,
     TKN_STR,
-    TKN_NUM,
-    TKN_EOF
+    TKN_NUM
 } TokenKind;
 ```
 
@@ -352,14 +351,9 @@ static Token *tokenize(File *file) {
         return NULL;
     }
 
-    cur->next = token_new(TKN_EOF, p, p, loc);
-    if (cur->next == NULL) {
-        return NULL;
+    if (cur != NULL) {
+        cur->is_eol = 1;
     }
-
-    cur = cur->next;
-    cur->has_spaces = 0;
-    cur->is_eol = 1;
 
     return head.next;
 }
@@ -367,7 +361,7 @@ static Token *tokenize(File *file) {
 
 ### Design notes
 
-- EOF token is always emitted to simplify parser loops.
+- The token list is **NULL-terminated** (no sentinel token). Consumers iterate while `tok != NULL`.
 - On lexical error, tokenization aborts and returns `NULL` after diagnostic.
 - `has_spaces` / `is_eol` are attached to the emitted token that follows skipped text.
 
@@ -939,7 +933,7 @@ TKN_ID("return")
 TKN_ID("x")
 TKN_PUNCT(";")
 TKN_PUNCT("}")
-TKN_EOF
+* (list terminates with NULL)
 ```
 
 Note: at tokenizer stage, keywords such as `int` and `return` are still `TKN_ID`.

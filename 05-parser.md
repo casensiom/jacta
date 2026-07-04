@@ -311,7 +311,7 @@ static void parser_sync(Parser *p) {
     if (p == NULL) return;
 
     p->recovering = 1;
-    for (t = p->current; t != NULL && t->type != TKN_EOF; t = t->next) {
+    for (t = p->current; t != NULL; t = t->next) {
         if (token_is(t, TKN_PUNCT, ";")) {
             p->current = t->next;
             p->recovering = 0;
@@ -440,7 +440,7 @@ static ASTNode *parse_translation_unit(Parser *p) {
     tu = ast_new(AST_TRANSLATION_UNIT, p->current->location);
     if (tu == NULL) return NULL;
 
-    while (peek(p) != NULL && peek(p)->type != TKN_EOF) {
+    while (peek(p) != NULL) {
         ASTNode *ext = parse_external_declaration(p);
         if (ext != NULL) {
             ast_append(&tu->as.translation_unit.external_declarations, ext);
@@ -448,7 +448,7 @@ static ASTNode *parse_translation_unit(Parser *p) {
         }
 
         parser_sync(p);
-        if (peek(p) == NULL || peek(p)->type == TKN_EOF) break;
+        if (peek(p) == NULL) break;
     }
 
     return tu;
@@ -929,7 +929,7 @@ static ASTNode *parse_compound_statement(Parser *p) {
     node = ast_new(AST_COMPOUND_STMT, peek(p)->location);
     if (node == NULL) return NULL;
 
-    while (!token_is(peek(p), TKN_PUNCT, "}") && peek(p)->type != TKN_EOF) {
+    while (!token_is(peek(p), TKN_PUNCT, "}")) {
         ASTNode *item;
         if (is_declaration_start(peek(p))) {
             item = parse_declaration(p);

@@ -16,6 +16,7 @@
 - [x] Write tokenize_punctuation (multi-char and single-char punctuators)
 - [x] Write helper APIs (token_new, TokenizerError, report_error)
 - [x] Add end-to-end tokenizer example
+- [x] Replace EOF token with NULL-terminated list (TKN_EOF removed, tokenize() returns NULL-terminated list, updated all consumers)
 
 # Preprocessor
 - [x] Define supported preprocessor features and phased rollout

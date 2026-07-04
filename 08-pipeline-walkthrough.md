@@ -64,7 +64,8 @@ Selected tokens (shortened):
 | … | … | … |
 | n | `TKN_NUM` | `1.5f` |
 | n+1 | `TKN_NUM` | `2.5f` |
-| n+2 | `TKN_EOF` | *(EOF)* |
+
+The list is **NULL-terminated**: consumers iterate while `tok != NULL`. No sentinel EOF token is emitted.
 
 Why this is correct:
 
