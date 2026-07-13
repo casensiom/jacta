@@ -37,13 +37,16 @@ To keep implementation incremental and teachable:
 
 - conditional `#if` expression evaluation starts with a simplified evaluator,
 - macro lookup storage uses dynamic arrays (already implemented in section 1),
-- non-`once` pragmas are accepted but treated as implementation-defined warnings.
+- non-`once` pragmas are accepted but treated as implementation-defined warnings,
+- macro lookup optimization beyond array-based storage is deferred,
+- full parser-level expression evaluator for all `#if` operators is deferred,
+- full portability behavior for every vendor-specific pragma is deferred.
 
-Later subtasks can extend behavior without changing the public model.
+Later sections can extend behavior without changing the public model.
 
 ## Preprocessor concepts introduced now
 
-Before implementing details, we define the core concepts used in upcoming subtasks.
+Before implementing details, we define the core concepts used in upcoming sections.
 
 ### Directive
 
@@ -80,324 +83,14 @@ This requires:
 - tracking of already processed files for guard-like behavior,
 - location updates so diagnostics still reference correct file/line.
 
-## End-to-end flow (high level)
-
-The preprocessor works with two token lists:
-
-- **ORIG**: the input stream, which starts as the tokenizer output and grows as macros expand or `#include` inserts new tokens.
-- **CLONE**: the output stream being built for the parser. Normal tokens are cloned from ORIG to CLONE; directives and inactive-branch tokens are consumed from ORIG but never reach CLONE.
-
-The main loop walks ORIG left to right (never backtracking) and decides for each token:
-
-1. Is it the start of a preprocessing directive? → handle it, advance past the directive.
-2. Is it a macro invocation? → expand the macro, insert the expansion into ORIG right after the current position, and advance (the next iteration will process the first expanded token).
-3. Otherwise → clone the token to CLONE and advance.
-
-Details of the traversal model, with ASCII-art walk-throughs and the main loop pseudocode, are given in the next section.
-
-## Token stream traversal model
-
-### Why this model is needed
-
-Before explaining each directive and expansion rule, we need to understand **how the preprocessor moves through tokens**. All the operations described later (macro expansion, directive handling, include loading) happen inside a single traversal loop. Understanding this loop first makes every later section clearer.
-
-### Two-list model
-
-The preprocessor works with two distinct token lists:
-
-- **ORIG** (original list): the input token stream. It starts as the tokenizer's output and can **grow** when macros expand or `#include` inserts new tokens.
-- **CLONE** (output list): the result token stream being built for the parser. Only non-preprocessor tokens end up here. Directives and conditional-branch tokens never reach CLONE.
-
-```
-[ORIG ]  ──→  A ──→ B ──→ C ──→ D ──→ E ──→ F ──→ EOF
-[CLONE]  ──→  (empty)
-```
-
-The preprocessor maintains a **cursor** that always advances forward through ORIG. It never backtracks or rewinds.
-
-### The main loop
-
-```c
-Token *pp_traverse(PreprocessorState *st, Token *orig) {
-    Token *clone_head = NULL;         /* start of output list */
-    Token **clone_tail = &clone_head; /* pointer to end link */
-
-    Token *cur = orig;
-
-    while (cur && cur->kind != TK_EOF) {
-
-        /* ----- 1) Check if we reached the end of an expansion tree ----- */
-        if (cur == st->hideset_mark) {
-            st->hideset_mark = NULL;
-            st->hideset_disabled.length = 0;
-        }
-
-        /* ----- 2) Preprocessing directive? ----- */
-        if (token_is_at_directive_start(cur)) {
-            if (!pp_handle_directive(st, &cur)) {
-                pp_token_list_free(clone_head);
-                return NULL;           /* fatal preprocessing error */
-            }
-            continue;
-        }
-
-        /* ----- 3) Macro invocation (with hide-set check)? ----- */
-        Macro *m = NULL;
-        if (token_is_identifier(cur))
-            m = macro_find(st, cur);
-
-        if (m != NULL && !macro_name_is_disabled(st, m)) {
-            cur = macro_move_last(st, cur, m);
-            Token *rest = cur->next;
-
-            macro_name_set_disabled(st, m, rest);
-
-            Token *expansion = pp_expand_macro(st, m);
-
-            if (expansion) {
-                Token *last = expansion;
-                while (last->next) last = last->next;
-                last->next = rest;
-                cur->next = expansion;
-            }
-
-            cur = cur->next;
-            continue;
-        }
-
-        /* ----- 4) Normal token: clone to CLONE ----- */
-        *clone_tail = pp_token_clone(cur);
-        clone_tail = &(*clone_tail)->next;
-        cur = cur->next;
-    }
-
-    /* cleanup in case EOF was reached before the mark */
-    st->hideset_mark = NULL;
-    st->hideset_disabled.length = 0;
-
-    return clone_head;
-}
-```
-
-Every line in this loop follows the same rule: **advance cur and let the next iteration decide what to do**. This is what makes the model simple — there is no recursion at the traversal level.
-
-Key points about the hide-set integration:
-
-- **`macro_move_last`**: advances `cur` from the macro name to the last token of the invocation. For object-like macros `cur` stays where it is; for function-like macros `cur` advances past `(` ... `)` so that `rest` captures the correct next token.
-- **`macro_name_is_disabled`**: checks if `m->name` appears in `st->hideset_disabled` (textual comparison).
-- **`macro_name_set_disabled`**: pushes `m->name` onto `hideset_disabled` and sets `hideset_mark` on the first call of the expansion.
-
-### Walk-through examples
-
-#### Normal token (clone to CLONE)
-
-```
-Before:
-[ORIG ]  ──→ ... ──→ X ──→ Y ──→ ...
-                      ↑
-                    cur
-[CLONE]  ──→ ... ──→ A
-
-After:
-[ORIG ]  ──→ ... ──→ X ──→ Y ──→ ...
-                             ↑
-                           cur
-[CLONE]  ──→ ... ──→ A ──→ X
-```
-
-`X` is appended to CLONE. The cursor advances to `Y`.
-
-#### Macro expansion (insert into ORIG)
-
-Start: cursor on `C`, which matches an object-like macro `C → W X Y Z`.
-
-```
-[ORIG ]  ──→ A ──→ B ──→ C ──→ D ──→ E ──→ F ──→ EOF
-                           ↑
-                         cur
-[CLONE]  ──→ A ──→ B
-```
-
-Step 1: expand macro `C`, producing `W ──→ X ──→ Y ──→ Z` (a linked list).
-
-Step 2: splice into ORIG after `C`:
-
-```
-[ORIG ]  ──→ A ──→ B ──→ C ──→ W ──→ X ──→ Y ──→ Z ──→ D ──→ E ──→ F ──→ EOF
-                           ↑
-                         cur
-```
-
-Step 3: advance `cur = cur->next`:
-
-```
-[ORIG ]  ──→ A ──→ B ──→ C ──→ W ──→ X ──→ Y ──→ Z ──→ D ──→ E ──→ F ──→ EOF
-                                  ↑
-                                cur
-```
-
-Now, on next iteration, `W` is processed. If `W` is also a macro, it expands in the same way — no separate rescan pass needed. This is **expansion-on-advance**: rescan happens naturally because the cursor walks through the newly inserted tokens.
-
-#### `#include` (load and inject)
-
-```
-Before:
-[ORIG ]  ──→ ... ──→ #include "header.h" ──→ D ──→ ...
-                      ↑
-                    cur
-```
-
-Step 1: `pp_handle_directive` detects `#include`, resolves the file, tokenizes it:
-
-```
-Loaded tokens: H1 ──→ H2 ──→ H3 ──→ EOF_incl
-```
-
-Step 2: replace the include directive line in ORIG with the loaded tokens:
-
-```
-[ORIG ]  ──→ ... ──→ H1 ──→ H2 ──→ H3 ──→ D ──→ ...
-                      ↑
-                    cur
-```
-
-`cur` now points to the first included token. The main loop processes `H1`, `H2`, `H3` as if they were part of the original file. After `H3`, it reaches `D` and continues normally.
-
-#### Recursion guard in action (hide-set marker walk-through)
-
-Suppose we have:
-
-```c
-#define A B
-#define B A
-```
-
-And the original token stream starts with `A`:
-
-```
-[ORIG ]  ──→ A ──→ D ──→ EOF
-[CLONE]  ──→  (empty)
-```
-
-**Iteration 1**: `cur` at `A`. `A` is a macro. `macro_name_is_disabled` returns 0 (hide-set is empty).
-
-- `macro_name_set_disabled(st, m_A, D)`: since `hideset_mark` is NULL, set `hideset_mark = D`.
-- Push `A`'s name onto `hideset_disabled`.
-- Expand `A` → produces `B`.
-- Splice `B` into ORIG after `A`, `cur` advances to `B`.
-
-```
-[ORIG ]  ──→ A ──→ B ──→ D ──→ EOF
-                    ↑
-                  cur
-State: hideset_mark = D, hideset_disabled = [A]
-```
-
-**Iteration 2**: `cur` at `B`. Not at `hideset_mark` (B != D). `B` is a macro.
-
-- `macro_name_is_disabled(st, m_B)`: `B` not in `[A]`, returns 0.
-- `macro_name_set_disabled(st, m_B, D)`: `hideset_mark` is already set (D), so no change.
-- Push `B`'s name onto `hideset_disabled`.
-- Expand `B` → produces `A`.
-- Splice `A` into ORIG after `B`, `cur` advances to new `A`.
-
-```
-[ORIG ]  ──→ A ──→ B ──→ A ──→ D ──→ EOF
-                           ↑
-                         cur
-State: hideset_mark = D, hideset_disabled = [A, B]
-```
-
-**Iteration 3**: `cur` at the new `A`. Not at `hideset_mark` (A != D). `A` is a macro.
-
-- `macro_name_is_disabled(st, m_A)`: `A` is in `[A, B]`, returns 1.
-- `A` is **not expanded**. It is cloned to CLONE as a normal identifier.
-- `cur` advances to `D`.
-
-```
-[ORIG ]  ──→ A ──→ B ──→ A ──→ D ──→ EOF
-                                  ↑
-                                cur
-[CLONE]  ──→ A
-State: hideset_mark = D, hideset_disabled = [A, B]
-```
-
-**Iteration 4**: `cur == D == hideset_mark`. The hide-set is cleared:
-
-```
-State: hideset_mark = NULL, hideset_disabled = []
-```
-
-`D` is not a macro, so it is cloned to CLONE and the loop continues normally.
-
-Final output: `A` (the `A` that `B` expanded to, stopped by the hide-set).
-
-This is exactly the correct behavior: `A` is only expanded once, `B` once, and the second `A` produced by `B`'s expansion is treated as a normal identifier.
-
-#### Inactive conditional branch (skip, no clone)
-
-```
-#if 0
-int dead;
-#endif
-int alive;
-```
-
-When `#if 0` marks the branch inactive:
-- `int` `dead` `;` are consumed from ORIG (cursor advances) but **not** cloned to CLONE,
-- `#endif` is handled by the conditional logic (pops the scope),
-- `int` `alive` `;` is cloned normally.
-
-The conditional stack tracking happens inside `pp_handle_directive`. The main loop does not need special case logic for inactive branches — the directive handler simply advances `cur` past them.
-
-### Summary of cursor behavior
-
-| Token kind | ORIG | CLONE | Cursor advance |
-|---|---|---|---|
-| Normal token | Unchanged | Cloned | 1 position |
-| Macro invocation | Expansion inserted after current token | Unchanged | 1 position (now sees expansion) |
-| `#define` / `#undef` | Consumed | Unchanged | Past directive line |
-| `#include` | Replaced with file tokens | Unchanged | First included token |
-| Conditional directive | Consumed; scope state updated | Unchanged | Past directive line |
-| Inactive branch tokens | Consumed | Unchanged | Past each token |
-| Other directive (`#line`, etc.) | Consumed; state updated | Unchanged | Past directive line |
-
-### Why ORIG grows instead of using a separate output queue
-
-Inserting macro expansions back into ORIG simplifies the model in two ways:
-
-1. **Rescan is automatic**: the cursor naturally walks through expanded tokens. There is no separate "rescan phase" or recursion beyond the macro expansion frame itself.
-2. **Nested includes work**: loading a header inserts its tokens into ORIG at the current position, and the cursor processes them immediately. When the included file ends, the cursor reaches the next token after the `#include`.
-
-This design avoids maintaining multiple token queues or explicit rescan logic at the traversal level.
-
-## Directive handling map
-
-This table defines the implementation intent for upcoming subtasks.
-
-| Directive | Primary action | Notes |
-|---|---|---|
-| `#include` | Load file and inject tokens | Uses configured search paths |
-| `#define` | Register macro | Object-like and function-like |
-| `#undef` | Remove macro | No-op if macro does not exist |
-| `#if` | Evaluate expression and push conditional scope | Simplified evaluator first |
-| `#ifdef` | Branch on macro-defined check | Equivalent to `defined(name)` |
-| `#ifndef` | Branch on macro-not-defined check | Negated `defined(name)` |
-| `#elif` | Continue same conditional block | Only if previous branches failed |
-| `#else` | Final branch in block | At most one `#else` |
-| `#endif` | Pop conditional scope | Must match a previous open scope |
-| `#line` | Override logical line/file for diagnostics | Basic support |
-| `#warning` | Emit warning diagnostic | Build continues |
-| `#error` | Emit error diagnostic and fail preprocessing | Build stops |
-| `#pragma` | Handle implementation-specific behavior | Support `once`; warn for unknown |
-
 ## Preprocessor data model (first concrete design)
 
-Why define this now:
+Why define this before the traversal model:
 
 - every directive needs shared mutable state,
 - macro expansion and conditional branches must see the same context,
-- include handling needs global tracking across nested files.
+- include handling needs global tracking across nested files,
+- the main loop (shown next) references `Macro`, `PreprocessorState`, and helper functions — defining these first makes the loop immediately understandable.
 
 In this tutorial version we use **dynamic arrays** from section 1 (`AC_ARRAY_DEFINE`) instead of hash maps.
 
@@ -474,9 +167,8 @@ typedef struct Macro {
 
 Token ownership rules used by this model:
 
-- `name` and `params[i]` point to identifier tokens from directive input (their `.next` links are ignored),
+- `name` and `params[i]` point to identifier tokens copied from the directive input line. The directive line's token list is freed after processing, so these fields must point to cloned tokens (not the originals). This is done during `#define` parsing: the macro name and each parameter name are duplicated via `pp_token_clone`.
 - `body` is a full clone of replacement tokens up to end-of-line,
-- cloning `body` allows changing the last cloned token's `.next` to a sentinel EOF token without mutating original tokenizer output,
 - for empty replacement lists (`#define EMPTY`), `body == NULL`.
 
 About token text fields:
@@ -507,7 +199,7 @@ Field responsibilities:
 - `search_paths`: include lookup order,
 - `cond_scopes`: conditional compilation stack,
 - `macros`: active macro definitions,
-- `info`: diagnostics and predefined macro context.
+- `info`: diagnostics and predefined macro context,
 - `hideset_mark`: token boundary that ends the current expansion tree; when `cur` reaches it, the hide-set is cleared,
 - `hideset_disabled`: array of macro name tokens that have been expanded within the current expansion tree; used to prevent recursive re-expansion.
 
@@ -527,9 +219,376 @@ Updates:
 
 This is not the fastest design, but it is easy to read and correct for the tutorial baseline.
 
+### Helper functions needed by the traversal loop
+
+These helpers are used by the main loop (shown in the next section). Defining them here avoids circular forward references.
+
+#### `pp_macro_capture_args` (unified argument capture and cursor advancement)
+
+This function captures the arguments of a function-like macro invocation and advances `cur` to the closing `)`. For object-like macros, it does nothing and returns an empty array.
+
+```c
+static TokenPtrArray pp_macro_capture_args(PreprocessorState *st, Macro *m, Token **cur) {
+    TokenPtrArray args = {0};
+
+    if (!m->is_function)
+        return args;  /* object-like: no arguments to capture */
+
+    /* advance past the macro name and the opening `(` */
+    *cur = (*cur)->next;  /* skip past `(` */
+
+    int depth = 0;
+    TokenPtrArray current_arg = {0};
+    AC_ARRAY_INIT(&current_arg);
+
+    while (*cur) {
+        if ((*cur)->kind == TK_LPAREN) {
+            depth++;
+            AC_ARRAY_PUSH(current_arg, *cur);
+        } else if ((*cur)->kind == TK_RPAREN) {
+            if (depth == 0) {
+                /* end of argument list: close last argument */
+                AC_ARRAY_PUSH(args, (Token *)current_arg.items);
+                current_arg.items = NULL;
+                current_arg.length = 0;
+                return args;
+            }
+            depth--;
+            AC_ARRAY_PUSH(current_arg, *cur);
+        } else if ((*cur)->kind == TK_COMMA && depth == 0) {
+            /* close current argument and start next */
+            AC_ARRAY_PUSH(args, (Token *)current_arg.items);
+            current_arg.items = NULL;
+            current_arg.length = 0;
+        } else {
+            AC_ARRAY_PUSH(current_arg, *cur);
+        }
+        *cur = (*cur)->next;
+    }
+
+    /* unbalanced — caller should handle error */
+    current_arg.items = NULL;
+    return args;
+}
+```
+
+For object-like macros, `*cur` stays unchanged (still points to the macro name token). For function-like macros, `*cur` ends up pointing to the closing `)`, so that `(*cur)->next` captures `rest` (the token after the entire invocation) correctly.
+
+The returned `TokenPtrArray` holds the argument sequences, one entry per argument. Each entry is a `Token*` pointing to the first token of that argument's captured sequence; the sequence is terminated by a NULL sentinel added during capture.
+
+#### Hide-set helpers (recursion guard)
+
+These are used by the main loop to prevent infinite recursive macro expansion. The mechanism is marker-based: macro names are pushed onto `hideset_disabled`, and when the cursor reaches `hideset_mark`, the entire tree is considered finished and the hide-set is cleared.
+
+```c
+/* Returns 1 if m->name is in the hideset_disabled array. */
+static int macro_name_is_disabled(PreprocessorState *st, Macro *m) {
+    int found;
+    AC_ARRAY_FIND(st->hideset_disabled, m->name, eq_token_name, found);
+    return found;
+}
+
+/* Pushes m->name onto hideset_disabled and sets the mark on first call. */
+static void macro_name_set_disabled(PreprocessorState *st, Macro *m, Token *rest) {
+    if (!st->hideset_mark)
+        st->hideset_mark = rest;
+    AC_ARRAY_PUSH(st->hideset_disabled, m->name);
+}
+```
+
+Where `eq_token_name` compares two `Token *` by their identifier text:
+```c
+static int eq_token_name(Token *a, Token *b) {
+    return ((a->len == b->len) && strncmp(a->pos, b->pos, a->len));
+}
+```
+
+## Token stream traversal model
+
+### Why this model is needed
+
+Before explaining each directive and expansion rule, we need to understand **how the preprocessor moves through tokens**. All the operations described later (macro expansion, directive handling, include loading) happen inside a single traversal loop. Understanding this loop first makes every later section clearer.
+
+### Two-list model
+
+The preprocessor works with two distinct token lists:
+
+- **ORIG** (original list): the input token stream. It starts as the tokenizer's output and can **grow** when macros expand or `#include` inserts new tokens.
+- **CLONE** (output list): the result token stream being built for the parser. Only non-preprocessor tokens end up here. Directives and conditional-branch tokens never reach CLONE.
+
+The preprocessor maintains a **cursor** that always advances forward through ORIG. It never backtracks or rewinds.
+
+```
+[ORIG ]  ──→  A ──→ B ──→ C ──→ D ──→ E ──→ F ──→ EOF
+[CLONE]  ──→  (empty)
+```
+
+### The main loop
+
+```c
+Token *pp_traverse(PreprocessorState *st, Token *orig) {
+    Token *clone_head = NULL;         /* start of output list */
+    Token **clone_tail = &clone_head; /* pointer to end link */
+
+    Token *cur = orig;
+
+    while (cur && cur->kind != TK_EOF) {
+
+        /* ----- 1) Check if we reached the end of an expansion tree ----- */
+        if (cur == st->hideset_mark) {
+            st->hideset_mark = NULL;
+            st->hideset_disabled.length = 0;
+        }
+
+        /* ----- 2) Preprocessing directive? ----- */
+        if (token_is_at_directive_start(cur)) {
+            if (!pp_handle_directive(st, &cur)) {
+                pp_token_list_free(clone_head);
+                return NULL;           /* fatal preprocessing error */
+            }
+            continue;
+        }
+
+        /* ----- 3) Macro invocation (with hide-set check)? ----- */
+        Macro *m = NULL;
+        if (token_is_identifier(cur))
+            m = macro_find(st, cur);
+
+        if (m != NULL && !macro_name_is_disabled(st, m)) {
+            /* capture arguments and advance cur to last token of invocation */
+            TokenPtrArray args = pp_macro_capture_args(st, m, &cur);
+            Token *rest = cur->next;
+
+            macro_name_set_disabled(st, m, rest);
+
+            Token *expansion = pp_expand_macro(st, m, args);
+
+            if (expansion) {
+                Token *last = expansion;
+                while (last->next) last = last->next;
+                last->next = rest;
+                cur->next = expansion;
+            }
+
+            cur = cur->next;
+            continue;
+        }
+
+        /* ----- 4) Normal token: clone to CLONE ----- */
+        *clone_tail = pp_token_clone(cur);
+        clone_tail = &(*clone_tail)->next;
+        cur = cur->next;
+    }
+
+    /* cleanup in case EOF was reached before the mark */
+    st->hideset_mark = NULL;
+    st->hideset_disabled.length = 0;
+
+    return clone_head;
+}
+```
+
+Every line in this loop follows the same rule: **advance cur and let the next iteration decide what to do**. This is what makes the model simple — there is no recursion at the traversal level.
+
+Key points about the macro invocation step:
+
+- **`pp_macro_capture_args`**: for object-like macros, `cur` stays unchanged (still on the macro name token). For function-like macros, `cur` advances to the closing `)`, and the function returns a `TokenPtrArray` with the captured argument sequences.
+- **`rest = cur->next`**: after `pp_macro_capture_args`, `cur` points to the last token of the invocation (the macro name for object-like, the closing `)` for function-like). So `cur->next` correctly captures the token after the entire invocation.
+- **`macro_name_is_disabled`**: checks if `m->name` appears in `st->hideset_disabled` (textual comparison).
+- **`macro_name_set_disabled`**: pushes `m->name` onto `hideset_disabled` and sets `hideset_mark` on the first call of the expansion.
+
+### Walk-through examples
+
+#### Normal token (clone to CLONE)
+
+```
+Before:
+[ORIG ]  ──→ ... ──→ X ──→ Y ──→ ...
+                      ↑
+                    cur
+[CLONE]  ──→ ... ──→ A
+
+After:
+[ORIG ]  ──→ ... ──→ X ──→ Y ──→ ...
+                             ↑
+                           cur
+[CLONE]  ──→ ... ──→ A ──→ X
+```
+
+`X` is appended to CLONE. The cursor advances to `Y`.
+
+#### Macro expansion (insert into ORIG)
+
+Start: cursor on `C`, which matches an object-like macro `C → W X Y Z`.
+
+```
+[ORIG ]  ──→ A ──→ B ──→ C ──→ D ──→ E ──→ F ──→ EOF
+                           ↑
+                         cur
+[CLONE]  ──→ A ──→ B
+```
+
+Step 1: `pp_macro_capture_args` for an object-like macro leaves `cur` unchanged (still on `C`).
+
+Step 2: expand macro `C`, producing `W ──→ X ──→ Y ──→ Z` (a linked list).
+
+Step 3: splice into ORIG after `C`:
+
+```
+[ORIG ]  ──→ A ──→ B ──→ C ──→ W ──→ X ──→ Y ──→ Z ──→ D ──→ E ──→ F ──→ EOF
+                           ↑
+                         cur
+```
+
+Step 4: advance `cur = cur->next`:
+
+```
+[ORIG ]  ──→ A ──→ B ──→ C ──→ W ──→ X ──→ Y ──→ Z ──→ D ──→ E ──→ F ──→ EOF
+                                  ↑
+                                cur
+```
+
+Now, on next iteration, `W` is processed. If `W` is also a macro, it expands in the same way — no separate rescan pass needed. This is **expansion-on-advance**: rescan happens naturally because the cursor walks through the newly inserted tokens.
+
+#### `#include` (load and inject)
+
+```
+Before:
+[ORIG ]  ──→ ... ──→ #include "header.h" ──→ D ──→ ...
+                      ↑
+                    cur
+```
+
+Step 1: `pp_handle_directive` detects `#include`, resolves the file, tokenizes and preprocesses it recursively:
+
+```
+Loaded tokens: H1 ──→ H2 ──→ H3 ──→ EOF_incl
+```
+
+Step 2: insert the preprocessed tokens into ORIG **after** the include directive line, positioning `cur` to the first inserted token:
+
+```
+[ORIG ]  ──→ ... ──→ #include "header.h" ──→ H1 ──→ H2 ──→ H3 ──→ D ──→ ...
+                                               ↑
+                                             cur
+```
+
+The directive itself stays in ORIG but is never cloned to CLONE — the main loop advances past it on the next iteration. The inserted tokens (`H1`, `H2`, `H3`) are processed normally by subsequent iterations.
+
+#### Recursion guard in action (hide-set marker walk-through)
+
+Suppose we have:
+
+```c
+#define A B
+#define B A
+```
+
+And the original token stream starts with `A`:
+
+```
+[ORIG ]  ──→ A ──→ D ──→ EOF
+[CLONE]  ──→  (empty)
+```
+
+**Iteration 1**: `cur` at `A`. `A` is a macro. `macro_name_is_disabled` returns 0 (hide-set is empty).
+
+- `pp_macro_capture_args(st, m_A, &cur)`: `A` is object-like, so `cur` stays on `A`.
+- `rest = cur->next` → `rest = D`.
+- `macro_name_set_disabled(st, m_A, D)`: since `hideset_mark` is NULL, set `hideset_mark = D`.
+- Push `A`'s name onto `hideset_disabled`.
+- Expand `A` → produces `B`.
+- Splice `B` into ORIG after `A`, `cur` advances to `B`.
+
+```
+[ORIG ]  ──→ A ──→ B ──→ D ──→ EOF
+                    ↑
+                  cur
+State: hideset_mark = D, hideset_disabled = [A]
+```
+
+**Iteration 2**: `cur` at `B`. Not at `hideset_mark` (B != D). `B` is a macro.
+
+- `macro_name_is_disabled(st, m_B)`: `B` not in `[A]`, returns 0.
+- `macro_name_set_disabled(st, m_B, D)`: `hideset_mark` is already set (D), so no change.
+- Push `B`'s name onto `hideset_disabled`.
+- Expand `B` → produces `A`.
+- Splice `A` into ORIG after `B`, `cur` advances to new `A`.
+
+```
+[ORIG ]  ──→ A ──→ B ──→ A ──→ D ──→ EOF
+                           ↑
+                         cur
+State: hideset_mark = D, hideset_disabled = [A, B]
+```
+
+**Iteration 3**: `cur` at the new `A`. Not at `hideset_mark` (A != D). `A` is a macro.
+
+- `macro_name_is_disabled(st, m_A)`: `A` is in `[A, B]`, returns 1.
+- `A` is **not expanded**. It is cloned to CLONE as a normal identifier.
+- `cur` advances to `D`.
+
+```
+[ORIG ]  ──→ A ──→ B ──→ A ──→ D ──→ EOF
+                                  ↑
+                                cur
+[CLONE]  ──→ A
+State: hideset_mark = D, hideset_disabled = [A, B]
+```
+
+**Iteration 4**: `cur == D == hideset_mark`. The hide-set is cleared:
+
+```
+State: hideset_mark = NULL, hideset_disabled = []
+```
+
+`D` is not a macro, so it is cloned to CLONE and the loop continues normally.
+
+Final output: `A` (the `A` that `B` expanded to, stopped by the hide-set).
+
+This is exactly the correct behavior: `A` is only expanded once, `B` once, and the second `A` produced by `B`'s expansion is treated as a normal identifier.
+
+#### Inactive conditional branch (skip, no clone)
+
+```
+#if 0
+int dead;
+#endif
+int alive;
+```
+
+When `#if 0` marks the branch inactive:
+- `int` `dead` `;` are consumed from ORIG (cursor advances) but **not** cloned to CLONE,
+- `#endif` is handled by the conditional logic (pops the scope),
+- `int` `alive` `;` is cloned normally.
+
+The conditional stack tracking happens inside `pp_handle_directive`. The main loop does not need special case logic for inactive branches — the directive handler simply advances `cur` past them.
+
+### Summary of cursor behavior
+
+| Token kind | ORIG | CLONE | Cursor advance |
+|---|---|---|---|
+| Normal token | Unchanged | Cloned | 1 position |
+| Macro invocation | Expansion inserted after macro name | Unchanged | To last token of invocation (object-like: name; function-like: closing `)`) |
+| `#define` / `#undef` | Consumed | Unchanged | Past directive line |
+| `#include` | File tokens inserted after directive | Unchanged | First included token |
+| Conditional directive | Consumed; scope state updated | Unchanged | Past directive line |
+| Inactive branch tokens | Consumed | Unchanged | Past each token |
+| Other directive (`#line`, etc.) | Consumed; state updated | Unchanged | Past directive line |
+
+### Why ORIG grows instead of using a separate output queue
+
+Inserting macro expansions back into ORIG simplifies the model in several ways:
+
+1. **Rescan is automatic**: the cursor naturally walks through expanded tokens. There is no separate "rescan phase" or recursion beyond the macro expansion frame itself.
+2. **Nested includes work**: loading a header inserts its tokens into ORIG at the current position, and the cursor processes them immediately. When the included file ends, the cursor reaches the next token after the `#include`.
+3. **Single-list memory management**: all temporary nodes (expansion replacements, included-file tokens) live on the same ORIG list. When preprocessing finishes, a single `pp_token_list_free(orig)` releases every node at once — no need to track multiple independent lists for each expansion or include operation.
+
+This design avoids maintaining multiple token queues or explicit rescan logic at the traversal level.
+
 ## `#define` and `#undef` directive model
 
-Why this comes first:
+Why this comes next:
 
 - all later steps (`#if`, `#ifdef`, macro expansion) depend on correct macro state,
 - these two directives define the lifecycle of entries in `PreprocessorState.macros`.
@@ -555,10 +614,10 @@ Input form:
 
 Parsing steps:
 
-1. Read macro name token (`Token *name`). Must be identifier.
+1. Read macro name token (`Token *name`). Must be identifier. The name token is cloned so its lifetime extends beyond the directive line.
 2. Detect function-like form only if `(` appears immediately after name (no whitespace split at directive level).
 3. If function-like:
-   - parse parameter identifiers into `TokenPtrArray params`,
+   - parse parameter identifiers into `TokenPtrArray params`, cloning each parameter name token,
    - detect trailing `...` and set `is_variadic = 1`,
    - reject malformed parameter list with diagnostic.
 4. Clone replacement tokens from current position to logical end-of-line into a new linked list (`body`).
@@ -601,7 +660,7 @@ Since `macros` is an array, operations are explicit and deterministic.
 
 ### Ownership and lifetime summary
 
-- `name` and `params[i]` are non-owning pointers to directive input tokens,
+- `name` and `params[i]` own their token data (cloned during `#define` parsing),
 - `body` is owning memory (full cloned token list),
 - cloned tokens with synthesized text must release `.str`,
 - replacing or removing a macro must free all owning fields before dropping pointer.
@@ -653,7 +712,7 @@ This substep handles only object-like macros:
 - matching macro has `is_function == 0`,
 - replacement uses macro `body` cloned at definition time.
 
-Function-like macros are intentionally deferred to the next subtask.
+Function-like macros are intentionally deferred to the next section.
 
 ### Expansion entry conditions
 
@@ -668,52 +727,25 @@ If any condition fails, emit token unchanged.
 
 ### Recursion guard (hide-set via ORIG cursor mark)
 
-Since the main loop is iterative (no recursive `pp_expand_macro` calls), we need a different mechanism to prevent infinite recursion. The approach is marker-based:
+The main loop (described in the [Token stream traversal model](#token-stream-traversal-model)) handles the hide-set mechanism. The expansion function itself does not manage it.
 
-- Before expanding a macro, push its name token onto `st->hideset_disabled`.
-- The first expansion in a tree also sets `st->hideset_mark` to the token **after** the current invocation (the `rest` pointer).
-- When the main loop's cursor reaches `st->hideset_mark`, the expansion tree is complete: clear `hideset_mark` and reset `hideset_disabled.length` to zero.
+Summary of the mechanism (already detailed in the main loop section):
+
+- Before expanding a macro, the main loop pushes its name onto `st->hideset_disabled`.
+- The first expansion in a tree sets `st->hideset_mark` to the token after the current invocation (`rest`).
+- When the cursor reaches `hideset_mark`, the hide-set is cleared.
 - Any macro whose name is in `hideset_disabled` is skipped (cloned without expansion).
-
-This way, all macros expanded within the same expansion tree (root + any nested expansions) are disabled until the cursor has passed the entire tree.
-
-### Helper functions for the hide-set
-
-```c
-/* Returns 1 if m->name is in the hideset_disabled array. */
-static int macro_name_is_disabled(PreprocessorState *st, Macro *m) {
-    int found;
-    AC_ARRAY_FIND(st->hideset_disabled, m->name, eq_token_name, found);
-    return found;
-}
-
-/* Pushes m->name onto hideset_disabled and sets the mark on first call. */
-static void macro_name_set_disabled(PreprocessorState *st, Macro *m, Token *rest) {
-    if (!st->hideset_mark)
-        st->hideset_mark = rest;
-    AC_ARRAY_PUSH(st->hideset_disabled, m->name);
-}
-```
-
-Where `eq_token_name` compares two `Token *` by their identifier text:
-```c
-static int eq_token_name(Token *a, Token *b) {
-    return token_text_equal(a, b);
-}
-```
 
 ### Replacement + rescan algorithm (how it connects to the traversal model)
 
-In the main loop (see [Token stream traversal model](#token-stream-traversal-model)), when a macro invocation is detected, the loop calls `pp_expand_macro` (which wraps expansion) and **inserts the result into ORIG after the current token**. This means the rescan happens naturally as the cursor advances through the new tokens.
+In the main loop, when a macro invocation is detected, the loop calls `pp_expand_macro` (which wraps expansion) and **inserts the result into ORIG after the current token**. This means the rescan happens naturally as the cursor advances through the new tokens.
 
 Within a single expansion frame:
 
 1. Clone `macro->body` into a fresh token list for this expansion use.
 2. If `body == NULL`, expansion yields no tokens.
 3. Remove trailing sentinel EOF from temporary replacement sequence.
-4. Rescan replacement tokens left-to-right:
-   - apply object-like expansion recursively where allowed,
-   - keep non-expandable tokens unchanged.
+4. Rescan replacement tokens left-to-right, expanding any nested macros that are not disabled by the hide-set. This is done by a helper function `pp_rescan_object_like`, which walks the cloned replacement tokens and, for each identifier token, checks if it matches an object-like macro that is not disabled. If it does, that token is further expanded recursively (with hide-set checking via the same mechanism).
 5. Return the resulting token sequence to the main loop, which splices it into ORIG.
 
 Why clone again at expansion time:
@@ -730,40 +762,12 @@ To keep behavior safe:
 - if limit is exceeded, emit diagnostic and stop preprocessing,
 - preserve token location metadata so diagnostics still point to useful source positions.
 
-### The `macro_move_last` helper
-
-The main loop uses `macro_move_last` to advance `cur` from the macro identifier to the last token of the invocation. This is needed so that `cur->next` captures `rest` (the token after the entire macro invocation) correctly.
-
-- For object-like macros: `cur` already points to the macro name, which is also the last token of the invocation. `macro_move_last` returns `cur` unchanged.
-- For function-like macros: the invocation spans from the name through `(args...)`. `macro_move_last` walks `cur->next` until it reaches the closing `)`, then returns that token.
-
-```c
-static Token *macro_move_last(PreprocessorState *st, Token *cur, Macro *m) {
-    if (!m->is_function)
-        return cur;  /* object-like: name is the only token */
-
-    /* function-like: advance past `( ... )` */
-    cur = cur->next;  /* skip past `(` */
-    int depth = 0;
-    while (cur) {
-        if (cur->kind == TK_LPAREN) {
-            depth++;
-        } else if (cur->kind == TK_RPAREN) {
-            if (depth == 0) return cur;  /* found closing ) */
-            depth--;
-        }
-        cur = cur->next;
-    }
-    return NULL;  /* unbalanced — caller should handle error */
-}
-```
-
-### Minimal pseudocode (now a lean body expander)
+### The `pp_expand_macro` helper
 
 The expansion work is split between the main loop (hide-set management + ORIG insertion) and a lean `pp_expand_macro` that only clones, substitutes, and rescans:
 
 ```c
-Token *pp_expand_macro(PreprocessorState *st, Macro *m) {
+Token *pp_expand_macro(PreprocessorState *st, Macro *m, TokenPtrArray args) {
     Token *rep = clone_macro_body(m->body); /* may be NULL */
     if (!rep) return NULL;
 
@@ -771,7 +775,7 @@ Token *pp_expand_macro(PreprocessorState *st, Macro *m) {
 
     /* For function-like: apply parameter substitution and paste/stringify */
     if (m->is_function) {
-        rep = substitute_macro_params(m, st->call_args, rep);
+        rep = substitute_macro_params(m, args, rep);
         /* pp_apply_stringify and pp_apply_token_paste would also be called here */
     }
 
@@ -779,7 +783,7 @@ Token *pp_expand_macro(PreprocessorState *st, Macro *m) {
 }
 ```
 
-Note: the old `pp_expand_object_like`/`pp_expand_function_like` functions that called `macro_disable`/`macro_enable` are no longer needed because the hide-set management is now done by the main loop. The body expander only does clone + substitute + rescan.
+The `pp_rescan_object_like` helper walks the expansion tokens and recursively expands any nested object-like macros that are not disabled. It uses the same hide-set check that the main loop uses (via `macro_name_is_disabled`). Practical implementation detail: since this rescan runs inside a single expansion frame, and the hide-set is managed at the main-loop level via `hideset_mark`, the rescan helper should apply recursive expansion only for macros whose names are not in `hideset_disabled`. The hide-set mark ensures that once the cursor (in the main loop) passes the entire expansion tree, the disable list is reset for subsequent tokens.
 
 ### Example
 
@@ -832,9 +836,9 @@ Input form:
 F(arg0, arg1, nested(a, b), ...)
 ```
 
-Algorithm:
+Algorithm: `pp_macro_capture_args` (defined in the [Helper functions](#pp_macro_capture_args-unified-argument-capture-and-cursor-advancement) section) does both jobs at once: it captures the argument token sequences and advances `cur` to the closing `)`. The steps are:
 
-1. Consume opening `(`.
+1. Starting from the token after the macro name token, consume opening `(`.
 2. Initialize `depth = 0` and start first argument buffer.
 3. For each token until matching closing `)` at `depth == 0`:
    - if token is `(`, increment `depth` and append token,
@@ -842,6 +846,7 @@ Algorithm:
    - if token is `,` and `depth == 0`, close current argument and start next,
    - otherwise append token to current argument.
 4. On final `)` at `depth == 0`, close last argument and end capture.
+5. Return the `TokenPtrArray` containing all captured argument sequences.
 
 Diagnostics:
 
@@ -851,7 +856,7 @@ Diagnostics:
 
 ### Parameter substitution model
 
-Given captured arguments and macro definition (`params`, `is_variadic`, `body`):
+Given captured arguments (`args`) and macro definition (`params`, `is_variadic`, `body`):
 
 1. Clone macro `body` for this invocation.
 2. Walk cloned body tokens left-to-right.
@@ -880,14 +885,14 @@ Example:
 
 Function-like expansion uses the same hide-set mechanism as object-like expansion, but the hide-set check and push are done by the **main loop** (via `macro_name_is_disabled` / `macro_name_set_disabled`) rather than inside the expansion function itself. The main loop calls `pp_expand_macro` only after verifying the macro is not disabled.
 
-The `macro_move_last` helper advances `cur` past the entire function-like invocation (including the `(args...)` part) before the main loop sets the hide-set and splices the expansion. This ensures `rest` points to the correct token after the closing `)`.
+The `pp_macro_capture_args` helper advances `cur` past the entire function-like invocation (including the `(args...)` part) before the main loop sets the hide-set and splices the expansion. This ensures `rest` points to the correct token after the closing `)`.
 
 ### Minimal pseudocode
 
-The expansion body for function-like macros is the same `pp_expand_macro` shown in the object-like section — the main loop handles hide-set, `macro_move_last` handles argument-span detection, and `pp_expand_macro` only clones the body, substitutes parameters, and rescans:
+The expansion body for function-like macros is the same `pp_expand_macro` shown in the object-like section — the main loop handles hide-set, `pp_macro_capture_args` captures arguments and advances the cursor, and `pp_expand_macro` only clones the body, substitutes parameters, and rescans:
 
 ```c
-Token *pp_expand_macro(PreprocessorState *st, Macro *m) {
+Token *pp_expand_macro(PreprocessorState *st, Macro *m, TokenPtrArray args) {
     Token *rep = clone_macro_body(m->body);
     if (!rep) return NULL;
 
@@ -895,7 +900,7 @@ Token *pp_expand_macro(PreprocessorState *st, Macro *m) {
 
     /* For function-like: substitute parameters */
     if (m->is_function) {
-        rep = substitute_macro_params(m, st->call_args, rep);
+        rep = substitute_macro_params(m, args, rep);
         /* pp_apply_stringify and pp_apply_token_paste also called here */
     }
 
@@ -924,7 +929,7 @@ After function-like substitution and rescan:
 int x = ((2 + 1) * (5));
 ```
 
-Note: stringification (`#`) and token pasting (`##`) are documented in the next dedicated subtasks.
+Note: stringification (`#`) and token pasting (`##`) are documented in the next dedicated sections.
 
 ## Stringification (`#`) behavior
 
@@ -1107,8 +1112,8 @@ If not active:
 
 Reminder of fields:
 
-- `parent_active`: outer level active state,
-- `branch_active`: active state of current branch,
+- `parent_active`: whether the outer scope is active,
+- `branch_active`: whether the current branch is active,
 - `branch_taken`: whether one branch in this block already matched,
 - `else_seen`: whether `#else` already appeared.
 
@@ -1121,7 +1126,18 @@ int pp_is_currently_active(const PreprocessorState *st) {
 }
 ```
 
-## Simplified `#if` expression evaluator (first implementation)
+### The `defined` operator
+
+The `defined` operator is special because its argument **is not macro-expanded**, unlike other tokens in an `#if` expression. It can appear in two forms:
+
+- `defined NAME`
+- `defined(NAME)`
+
+Both produce 1 if the named macro is currently defined (even if empty), and 0 otherwise.
+
+The evaluation pipeline handles `defined` before macro-expanding the rest of the expression tokens (see next subsection). This ensures that `#if defined(MACRO)` checks the pre-expansion state of `MACRO`, which is the correct C11 behavior.
+
+### Simplified `#if` expression evaluator (first implementation)
 
 Why simplified first:
 
@@ -1139,16 +1155,21 @@ Supported now:
 
 Out of scope for this first pass:
 
-- arithmetic/bitwise precedence full set,
-- `> >= < <=`, shifts, ternary,
+- full set of relational/comparison operators (`>`, `>=`, `<`, `<=`),
+- shifts (`<<`, `>>`),
+- ternary (`? :`),
+- bitwise operators (`&`, `|`, `^`, `~`),
 - character constants and `sizeof`-like forms.
+
+Note: `==` and `!=` are supported, as listed above.
 
 ### Evaluation pipeline
 
-1. Macro-expand expression tokens (except operand of `defined`).
-2. Replace undefined identifiers with `0`.
-3. Parse with small precedence parser (`!` > `==/!=` > `&&` > `||`).
-4. Convert final value to boolean (`0` false, non-zero true).
+1. Handle `defined` expressions: evaluate them and replace with `0` or `1` tokens. The operand of `defined` is **not** macro-expanded.
+2. Macro-expand remaining expression tokens (except the `defined` operands already resolved).
+3. Replace undefined identifiers with `0`.
+4. Parse with small precedence parser (`!` > `==/!=` > `&&` > `||`).
+5. Convert final value to boolean (`0` false, non-zero true).
 
 If expression is malformed, emit preprocessing error and mark branch inactive.
 
@@ -1156,7 +1177,8 @@ If expression is malformed, emit preprocessing error and mark branch inactive.
 
 ```c
 int pp_eval_if_expr(PreprocessorState *st, Token *expr, int *out_value) {
-    Token *expanded = pp_expand_condition_expr(st, expr);
+    Token *resolved = pp_resolve_defined_exprs(st, expr);
+    Token *expanded = pp_expand_condition_expr(st, resolved);
     if (!expanded) return 0;
 
     Token *norm = pp_replace_undefined_ident_with_zero(expanded);
@@ -1168,33 +1190,33 @@ int pp_eval_if_expr(PreprocessorState *st, Token *expr, int *out_value) {
 }
 ```
 
-## Directive behavior in conditional blocks
+### Directive behavior in conditional blocks
 
-### `#if`
+#### `#if`
 
 Behavior:
 
-1. compute `parent_active` from outer scope,
+1. compute `outer_active` from outer scope,
 2. evaluate expression to `cond` (0/1),
 3. push new scope:
-   - `parent_active = parent_active`,
-   - `branch_active = parent_active && cond`,
-   - `branch_taken = parent_active && cond`,
+   - `parent_active = outer_active`,
+   - `branch_active = outer_active && cond`,
+   - `branch_taken = outer_active && cond`,
    - `else_seen = 0`.
 
-### `#ifdef`
+#### `#ifdef`
 
 Equivalent to `#if defined(NAME)`.
 
 `cond = macro_exists(NAME)` and then same push logic as `#if`.
 
-### `#ifndef`
+#### `#ifndef`
 
 Equivalent to `#if !defined(NAME)`.
 
 `cond = !macro_exists(NAME)` and then same push logic as `#if`.
 
-### `#elif`
+#### `#elif`
 
 Valid only when a matching open conditional scope exists and `else_seen == 0`.
 
@@ -1202,10 +1224,10 @@ Update top scope:
 
 1. if `branch_taken` is already true -> `branch_active = 0`,
 2. else evaluate expression to `cond`,
-3. set `branch_active = parent_active && cond`,
+3. set `branch_active = outer_active && cond`,
 4. if branch became active, set `branch_taken = 1`.
 
-### `#else`
+#### `#else`
 
 Valid only once per scope.
 
@@ -1213,10 +1235,10 @@ Update top scope:
 
 1. if `else_seen` already true -> error,
 2. set `else_seen = 1`,
-3. set `branch_active = parent_active && !branch_taken`,
+3. set `branch_active = outer_active && !branch_taken`,
 4. set `branch_taken = 1` when `branch_active` is true.
 
-### `#endif`
+#### `#endif`
 
 Pop one `ConditionScope`.
 
@@ -1224,7 +1246,7 @@ If stack is empty, emit unmatched `#endif` error.
 
 At end of preprocessing, non-empty stack is an error (missing `#endif`).
 
-## Unified control-flow pseudocode
+### Unified control-flow pseudocode
 
 ```c
 int pp_handle_conditional_directive(PreprocessorState *st, Token *line) {
@@ -1252,7 +1274,7 @@ int pp_handle_conditional_directive(PreprocessorState *st, Token *line) {
 }
 ```
 
-## Example
+### Example
 
 ```c
 #define DEBUG 1
@@ -1271,6 +1293,26 @@ Resulting active output tokens:
 ```c
 int trace = 1;
 ```
+
+## Directive handling map
+
+This table defines the implementation intent for upcoming sections. It appears here (after conditional compilation, `#define`, `#undef`, and macro expansion have been explained) so the reader has enough context for each entry.
+
+| Directive | Primary action | Notes |
+|---|---|---|
+| `#include` | Load file and inject tokens | Uses configured search paths |
+| `#define` | Register macro | Object-like and function-like |
+| `#undef` | Remove macro | No-op if macro does not exist |
+| `#if` | Evaluate expression and push conditional scope | Simplified evaluator first |
+| `#ifdef` | Branch on macro-defined check | Equivalent to `defined(name)` |
+| `#ifndef` | Branch on macro-not-defined check | Negated `defined(name)` |
+| `#elif` | Continue same conditional block | Only if previous branches failed |
+| `#else` | Final branch in block | At most one `#else` |
+| `#endif` | Pop conditional scope | Must match a previous open scope |
+| `#line` | Override logical line/file for diagnostics | Basic support |
+| `#warning` | Emit warning diagnostic | Build continues |
+| `#error` | Emit error diagnostic and fail preprocessing | Build stops |
+| `#pragma` | Handle implementation-specific behavior | Support `once`; warn for unknown |
 
 ## `#include` handling model
 
@@ -1347,9 +1389,11 @@ The include handler follows the same ORIG insertion model used by macro expansio
 2. Resolve absolute/canonical path using search rules.
 3. If file is once-only and already included, advance `cur` past the directive line and return success with no token injection.
 4. Read file content and tokenize it.
-5. Preprocess included token stream recursively (depth + 1).
-6. Splice the resulting preprocessed tokens into ORIG at the current cursor position (replacing the directive line).
+5. Preprocess included token stream **recursively** (depth + 1). The `preprocess_with_depth` function calls `pp_traverse` on the included file's tokens, which processes all directives and macros within that file before returning the preprocessed token list.
+6. Insert the preprocessed tokens into ORIG **after** the include directive (not replacing it), and position `cur` to the first included token.
 7. Update logical file/line context for diagnostics before and after recursion.
+
+The recursion model: `preprocess_with_depth(st, tokens, depth)` wraps `pp_traverse` with a check on `depth < MAX_INCLUDE_DEPTH`. This depth counter is distinct from the expansion depth limit; it prevents stack overflow from circular includes.
 
 ### Minimal pseudocode
 
@@ -1373,22 +1417,35 @@ int pp_handle_include(PreprocessorState *st, Token **cur) {
     if (!f) return pp_error("cannot read include file", *cur);
 
     Token *tok = tokenize(f);
+    /*
+     * preprocess_with_depth calls pp_traverse recursively on the
+     * included file's tokens. It returns a preprocessed token list
+     * with all directives and macros within the included file
+     * already resolved.
+     */
     Token *pre = preprocess_with_depth(st, tok, st->include_depth + 1);
 
     pp_leave_include(st, path);
 
-    /* splice preprocessed tokens into ORIG, replacing the directive line */
-    Token *rest = pp_skip_directive_line(*cur)->next;
+    /*
+     * Insert preprocessed tokens after the include directive.
+     * The directive stays in ORIG but is never cloned to CLONE.
+     */
+    Token *directive_end = pp_skip_directive_line(*cur);
+    Token *rest = directive_end->next;
+
     if (pre) {
         Token *last = pre;
         while (last->next) last = last->next;
+        /* splice: directive -> pre -> ... -> rest */
+        directive_end->next = pre;
         last->next = rest;
 
         /* advance cursor to first token of the included content */
         *cur = pre;
     } else {
         /* empty include result: advance past directive line */
-        *cur = pp_skip_directive_line(*cur)->next;
+        *cur = directive_end->next;
     }
 
     return 1;
@@ -1552,16 +1609,6 @@ If later we see:
 
 preprocessing stops with fatal diagnostic at current logical location.
 
-## Constraints and non-goals (current step)
-
-This subtask defines architecture and behavior scope only.
-
-Not implemented in this step:
-
-- full parser-level expression evaluator for all `#if` operators,
-- full portability behavior for every vendor-specific pragma,
-- optimization of macro lookups beyond array-based storage.
-
 ## End-to-end preprocessor examples
 
 Why include this now:
@@ -1624,7 +1671,7 @@ Input (`build_config.h`):
 ```c
 #define MODE_PROD 0
 
-#if !defined(MODE_PROD) || (MODE_PROD == 0)
+#if !defined(MODE_PROD)
 #error production mode is required
 #endif
 
@@ -1633,12 +1680,22 @@ int boot = 1;
 
 Expected behavior summary:
 
-1. conditional expression evaluates true,
-2. `#error` emits fatal diagnostic,
-3. preprocessing stops,
-4. tokens after the fatal directive are not emitted.
+1. `defined(MODE_PROD)` evaluates to 1 (macro exists),
+2. `!1` is `0`, so `#if !defined(MODE_PROD)` is false,
+3. the `#error` branch is **not entered**, preprocessing continues,
+4. `int boot = 1;` is emitted normally.
 
-Possible diagnostics:
+This example avoids operators beyond the simplified evaluator's scope (`defined`, `!`, and integer literals are all supported). For a fatal error demonstration, consider:
+
+```c
+#undef MODE_PROD
+
+#if !defined(MODE_PROD)
+#error production mode is required
+#endif
+```
+
+Now `defined(MODE_PROD)` is `0`, `!0` is `1`, the condition is true, and the `#error` fires:
 
 ```text
 build_config.h:4: error: production mode is required

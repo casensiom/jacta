@@ -19,6 +19,11 @@
 - [x] Replace EOF token with NULL-terminated list (TKN_EOF removed, tokenize() returns NULL-terminated list, updated all consumers)
 
 # Preprocessor
+- [x] Complete structural review: reorder data model before traversal, add missing fields and explanations, fix ownership and notation issues, merge redundant sections
+- [x] Unify pp_macro_capture_args (capture + cursor advance in one function, remove call_args from PreprocessorState)
+- [x] Fix #include model: tokens inserted after directive (not replacing it)
+- [x] Fix Summary of cursor behavior table (macro invocation and #include rows)
+- [x] Add single-list memory management point to "Why ORIG grows"
 - [x] Define supported preprocessor features and phased rollout
 - [x] Write preprocessor introduction and scope
 - [x] Define preprocessor data model (`PreprocessorState`, `Macro`, `ConditionScope`, `CompilerInfo`)
